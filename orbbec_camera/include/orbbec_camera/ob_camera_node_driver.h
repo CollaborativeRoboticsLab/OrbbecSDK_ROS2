@@ -16,15 +16,23 @@
 #pragma once
 #include <atomic>
 #include <thread>
+#include <chrono>
 
 #include <rclcpp/rclcpp.hpp>
 #include <semaphore.h>
 #include "ob_camera_node.h"
+#include "ob_lidar_node.h"
 #include "utils.h"
 #include "dynamic_params.h"
+#include <orbbec_camera_msgs/msg/device_status.hpp>
 
 #include "libobsensor/ObSensor.hpp"
 #include <pthread.h>
+#include <std_srvs/srv/empty.hpp>
+#include <backward_ros/backward.hpp>
+#include "libobsensor/hpp/Device.hpp"
+#include "libobsensor/hpp/RecordPlayback.hpp"
+#include "orbbec_camera_msgs/srv/set_bag_recording.hpp"
 
 namespace orbbec_camera {
 
@@ -46,7 +54,14 @@ class OBCameraNodeDriver : public rclcpp::Node {
   std::shared_ptr<ob::Device> selectDeviceByUSBPort(const std::shared_ptr<ob::DeviceList>& list,
                                                     const std::string& usb_port);
 
+  std::shared_ptr<ob::Device> selectDeviceByNetIP(const std::shared_ptr<ob::DeviceList>& list,
+                                                  const std::string& net_ip);
+
   void initializeDevice(const std::shared_ptr<ob::Device>& device);
+
+  void initializeBagPlayback();
+
+  void exportBagPresetJson(const std::string& bag_path);
 
   void startDevice(const std::shared_ptr<ob::DeviceList>& list);
 
@@ -64,19 +79,43 @@ class OBCameraNodeDriver : public rclcpp::Node {
 
   void resetDevice();
 
+  void deviceStatusTimer();
+
+  void rebootDeviceCallback(const std::shared_ptr<std_srvs::srv::Empty::Request> request,
+                            std::shared_ptr<std_srvs::srv::Empty::Response> response);
+
+  void setBagRecordingCallback(
+      const std::shared_ptr<orbbec_camera_msgs::srv::SetBagRecording::Request> request,
+      std::shared_ptr<orbbec_camera_msgs::srv::SetBagRecording::Response> response);
+  bool applyForceIpConfig();
+
+  OBDeviceAccessMode stringToAccessMode(const std::string& mode_str);
+  std::string accessModeToString(OBDeviceAccessMode mode);
+  OBClockType timestampClockTypeFromString(const std::string& clock_type_str);
+  std::string timestampClockTypeToString(OBClockType clock_type);
+
  private:
+  const rclcpp::NodeOptions node_options_;
   std::string config_path_;
   std::unique_ptr<ob::Context> ctx_ = nullptr;
   rclcpp::Logger logger_;
+  OBCallbackId device_changed_callback_id_ =
+      INVALID_CALLBACK_ID;  // Store callback ID for unregistering
   std::unique_ptr<OBCameraNode> ob_camera_node_ = nullptr;
+  std::unique_ptr<orbbec_lidar::OBLidarNode> ob_lidar_node_ = nullptr;
   std::shared_ptr<ob::Device> device_ = nullptr;
   std::shared_ptr<ob::DeviceInfo> device_info_ = nullptr;
   std::atomic_bool is_alive_{false};
   std::atomic_bool device_connected_{false};
+  std::atomic_bool device_connecting_{false};
+  std::atomic_bool stream_configuration_error_{false};
   std::string serial_number_;
   std::string device_unique_id_;
   std::string usb_port_;
+  std::string device_access_mode_str_;
+  OBDeviceAccessMode device_access_mode_ = OB_DEVICE_DEFAULT_ACCESS;
   bool enumerate_net_device_ = false;  // default false
+  std::string uvc_backend_;
   std::shared_ptr<Parameters> parameters_ = nullptr;
   std::shared_ptr<std::thread> query_thread_ = nullptr;
   std::shared_ptr<std::thread> device_count_update_thread_ = nullptr;
@@ -88,8 +127,8 @@ class OBCameraNodeDriver : public rclcpp::Node {
   std::mutex reset_device_mutex_;
   std::condition_variable reset_device_cond_;
   std::atomic_bool reset_device_flag_{false};
+  std::chrono::steady_clock::time_point last_reset_device_completion_time_;
   pthread_mutex_t* orb_device_lock_ = nullptr;
-  sem_t* orb_device_sem_ = nullptr;
   pthread_mutexattr_t orb_device_lock_attr_;
   uint8_t* orb_device_lock_shm_addr_ = nullptr;
   int orb_device_lock_shm_fd_ = -1;
@@ -98,5 +137,33 @@ class OBCameraNodeDriver : public rclcpp::Node {
   int net_device_port_ = 0;
   int connection_delay_ = 100;
   bool enable_sync_host_time_ = true;
+  std::chrono::milliseconds time_sync_period_{6000};
+  std::string timestamp_clock_type_str_;
+  rclcpp::Service<std_srvs::srv::Empty>::SharedPtr reboot_device_srv_ = nullptr;
+  rclcpp::Service<orbbec_camera_msgs::srv::SetBagRecording>::SharedPtr set_bag_recording_srv_ =
+      nullptr;
+  std::chrono::time_point<std::chrono::system_clock> start_time_;
+  std::string extension_path_;
+  static backward::SignalHandling sh;  // for stack trace
+  std::atomic<bool> delay_stream_start_after_reconnect_{false};
+  rclcpp::TimerBase::SharedPtr device_status_timer_ = nullptr;
+  rclcpp::Publisher<orbbec_camera_msgs::msg::DeviceStatus>::SharedPtr device_status_pub_ = nullptr;
+  std::string node_name_;
+  bool force_ip_enable_{false};
+  bool force_ip_dhcp_{false};
+  std::string force_ip_mac_;          // e.g. "54:14:FD:06:07:DA"
+  std::string force_ip_address_;      // e.g. "192.168.1.10"
+  std::string force_ip_subnet_mask_;  // e.g. "255.255.255.0"
+  std::string force_ip_gateway_;      // e.g. "192.168.1.1"
+  std::atomic<bool> force_ip_success_{false};
+  std::string device_type_;
+  // bag recording
+  std::string bag_record_filename_;
+  bool bag_record_compression_ = true;
+  std::shared_ptr<ob::RecordDevice> record_device_ = nullptr;
+  // bag playback
+  std::string bag_filename_;
+  bool bag_loop_ = false;
+  std::shared_ptr<ob::PlaybackDevice> playback_device_ = nullptr;
 };
 }  // namespace orbbec_camera

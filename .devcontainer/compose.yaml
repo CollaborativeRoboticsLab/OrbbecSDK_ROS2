@@ -1,0 +1,11 @@
+services:
+  orbbec:
+    image: ${ORBBEC_IMAGE:-ghcr.io/collaborativeroboticslab/orbbecsdk_ros2:jazzy}
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+    restart: unless-stopped
+    privileged: true
+    network_mode: host
+    volumes:
+      - /dev:/dev

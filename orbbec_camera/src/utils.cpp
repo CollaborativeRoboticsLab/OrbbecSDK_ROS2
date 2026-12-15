@@ -14,27 +14,97 @@
  * limitations under the License.
  *******************************************************************************/
 
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <mutex>
 #include <regex>
+#include <sstream>
+#include <vector>
+#include <magic_enum/magic_enum.hpp>
 #include "orbbec_camera/utils.h"
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include "orbbec_camera/constants.h"
 namespace orbbec_camera {
+OBLogSeverity obLogSeverityFromString(const std::string_view &log_level) {
+  if (log_level == "debug") {
+    return OBLogSeverity::OB_LOG_SEVERITY_DEBUG;
+  }
+  if (log_level == "info") {
+    return OBLogSeverity::OB_LOG_SEVERITY_INFO;
+  }
+  if (log_level == "warn" || log_level == "warning") {
+    return OBLogSeverity::OB_LOG_SEVERITY_WARN;
+  }
+  if (log_level == "error") {
+    return OBLogSeverity::OB_LOG_SEVERITY_ERROR;
+  }
+  if (log_level == "fatal") {
+    return OBLogSeverity::OB_LOG_SEVERITY_FATAL;
+  }
+  return OBLogSeverity::OB_LOG_SEVERITY_OFF;
+}
+
+std::string getObSdkLogDirectory() {
+  const char *log_dir_override = std::getenv("ORBBEC_LOG_DIR");
+  if (log_dir_override && log_dir_override[0] != '\0') {
+    return (std::filesystem::path(log_dir_override) / "Log").string();
+  }
+  const char *home = std::getenv("HOME");
+  const std::filesystem::path home_dir = home != nullptr ? home : "";
+  return (home_dir / ".ros" / "Log").string();
+}
+
+std::string configureObSdkLoggerForTool(const std::string &tool_name,
+                                        const std::string &log_level) {
+  const auto severity = obLogSeverityFromString(log_level);
+  ob::Context::setLoggerSeverity(severity);
+  ob::Context::setLoggerToConsole(OBLogSeverity::OB_LOG_SEVERITY_OFF);
+
+  if (severity == OBLogSeverity::OB_LOG_SEVERITY_OFF) {
+    ob::Context::setLoggerToFile(OBLogSeverity::OB_LOG_SEVERITY_OFF, "");
+    return "";
+  }
+
+  const std::filesystem::path log_dir(getObSdkLogDirectory());
+  std::filesystem::create_directories(log_dir);
+
+  const auto now = std::chrono::system_clock::now();
+  const std::time_t now_time = std::chrono::system_clock::to_time_t(now);
+  std::tm tm{};
+#if defined(_WIN32)
+  localtime_s(&tm, &now_time);
+#else
+  localtime_r(&now_time, &tm);
+#endif
+
+  std::ostringstream file_name;
+  file_name << tool_name << "_sdk_" << std::put_time(&tm, "%Y%m%d_%H%M%S") << ".log";
+
+  ob::Context::setLoggerFileName(file_name.str());
+  ob::Context::setLoggerToFile(severity, log_dir.string().c_str());
+  return (log_dir / file_name.str()).string();
+}
+
 sensor_msgs::msg::CameraInfo convertToCameraInfo(OBCameraIntrinsic intrinsic,
                                                  OBCameraDistortion distortion, int width) {
   (void)width;
   sensor_msgs::msg::CameraInfo info;
-  info.distortion_model = sensor_msgs::distortion_models::RATIONAL_POLYNOMIAL;
+  info.distortion_model = getDistortionModels(distortion);
   info.width = intrinsic.width;
   info.height = intrinsic.height;
-  info.d.resize(8, 0.0);
-  info.d[0] = distortion.k1;
-  info.d[1] = distortion.k2;
-  info.d[2] = distortion.p1;
-  info.d[3] = distortion.p2;
-  info.d[4] = distortion.k3;
-  info.d[5] = distortion.k4;
-  info.d[6] = distortion.k5;
-  info.d[7] = distortion.k6;
+  if (info.distortion_model == sensor_msgs::distortion_models::RATIONAL_POLYNOMIAL) {
+    info.d = {distortion.k1, distortion.k2, distortion.p1, distortion.p2,
+              distortion.k3, distortion.k4, distortion.k5, distortion.k6};
+  } else if (info.distortion_model == sensor_msgs::distortion_models::EQUIDISTANT) {
+    info.d = {distortion.k1, distortion.k2, distortion.k3, distortion.k4};
+  } else {
+    info.d = {distortion.k1, distortion.k2, distortion.p1, distortion.p2, distortion.k3};
+  }
+  bool all_zero = std::all_of(info.d.begin(), info.d.end(), [](double val) { return val == 0.0; });
+  info.roi.do_rectify = all_zero;
 
   info.k.fill(0.0);
   info.k[0] = intrinsic.fx;
@@ -58,7 +128,7 @@ sensor_msgs::msg::CameraInfo convertToCameraInfo(OBCameraIntrinsic intrinsic,
 }
 
 void saveRGBPointsToPly(const std::shared_ptr<ob::Frame> &frame, const std::string &fileName) {
-  size_t point_size = frame->dataSize() / sizeof(OBColorPoint);
+  size_t point_size = frame->getDataSize() / sizeof(OBColorPoint);
   FILE *fp = fopen(fileName.c_str(), "wb+");
   std::shared_ptr<int> fp_guard(nullptr, [&fp](int *) {
     fflush(fp);
@@ -75,7 +145,7 @@ void saveRGBPointsToPly(const std::shared_ptr<ob::Frame> &frame, const std::stri
   fprintf(fp, "property uchar blue\n");
   fprintf(fp, "end_header\n");
 
-  const auto *points = (OBColorPoint *)frame->data();
+  const auto *points = (OBColorPoint *)frame->getData();
   CHECK_NOTNULL(points);
   for (size_t i = 0; i < point_size; i++) {
     fprintf(fp, "%.3f %.3f %.3f %d %d %d\n", points[i].x, points[i].y, points[i].z,
@@ -172,7 +242,7 @@ void saveDepthPointsToPly(const sensor_msgs::msg::PointCloud2::UniquePtr &msg,
 }
 
 void savePointsToPly(const std::shared_ptr<ob::Frame> &frame, const std::string &fileName) {
-  size_t point_size = frame->dataSize() / sizeof(OBPoint);
+  size_t point_size = frame->getDataSize() / sizeof(OBPoint);
   FILE *fp = fopen(fileName.c_str(), "wb+");
   std::shared_ptr<int> fp_guard(nullptr, [&fp](int *) {
     fflush(fp);
@@ -188,7 +258,7 @@ void savePointsToPly(const std::shared_ptr<ob::Frame> &frame, const std::string 
   fprintf(fp, "property float z\n");
   fprintf(fp, "end_header\n");
 
-  const auto *points = (OBPoint *)frame->data();
+  const auto *points = (OBPoint *)frame->getData();
   CHECK_NOTNULL(points);
   for (size_t i = 0; i < point_size; i++) {
     fprintf(fp, "%.3f %.3f %.3f\n", points[i].x, points[i].y, points[i].z);
@@ -197,8 +267,6 @@ void savePointsToPly(const std::shared_ptr<ob::Frame> &frame, const std::string 
 
 tf2::Quaternion rotationMatrixToQuaternion(const float rotation[9]) {
   Eigen::Matrix3f m;
-  // We need to be careful about the order, as RS2 rotation matrix is
-  // column-major, while Eigen::Matrix3f expects row-major.
   m << rotation[0], rotation[1], rotation[2], rotation[3], rotation[4], rotation[5], rotation[6],
       rotation[7], rotation[8];
   Eigen::Quaternionf q(m);
@@ -240,7 +308,7 @@ orbbec_camera_msgs::msg::Extrinsics obExtrinsicsToMsg(const OBD2CTransform &extr
 }
 
 rclcpp::Time fromMsToROSTime(uint64_t ms) {
-  auto total = static_cast<uint64_t>(ms * 1e6);
+  auto total = ms * 1000000ULL;
   uint64_t sec = total / 1000000000;
   uint64_t nano_sec = total % 1000000000;
   rclcpp::Time stamp(sec, nano_sec);
@@ -248,7 +316,7 @@ rclcpp::Time fromMsToROSTime(uint64_t ms) {
 }
 
 rclcpp::Time fromUsToROSTime(uint64_t us) {
-  auto total = static_cast<uint64_t>(us * 1e3);
+  auto total = us * 1000ULL;
   uint64_t sec = total / 1000000000;
   uint64_t nano_sec = total % 1000000000;
   rclcpp::Time stamp(sec, nano_sec);
@@ -270,6 +338,7 @@ OBFormat OBFormatFromString(const std::string &format) {
   std::string fixed_format;
   std::transform(format.begin(), format.end(), std::back_inserter(fixed_format),
                  [](const auto ch) { return std::isalpha(ch) ? toupper(ch) : ch; });
+  std::cout << "OBFormatFromString: " << fixed_format << std::endl;
   if (fixed_format == "MJPG") {
     return OB_FORMAT_MJPG;
   } else if (fixed_format == "MJPEG") {
@@ -338,10 +407,43 @@ OBFormat OBFormatFromString(const std::string &format) {
     return OB_FORMAT_BYR2;
   } else if (fixed_format == "RW16") {
     return OB_FORMAT_RW16;
-  } else if (fixed_format == "DISP16") {
-    return OB_FORMAT_DISP16;
-  } else {
+  } else if (fixed_format == "Y12C4") {
+    return OB_FORMAT_Y12C4;
+  } else if (fixed_format == "LIDAR_POINT") {
+    return OB_FORMAT_LIDAR_POINT;
+  } else if (fixed_format == "LIDAR_SPHERE_POINT") {
+    return OB_FORMAT_LIDAR_SPHERE_POINT;
+  } else if (fixed_format == "LIDAR_SCAN") {
+    return OB_FORMAT_LIDAR_SCAN;
+  } else if (fixed_format == "LIDAR_CALIBRATION") {
+    return OB_FORMAT_LIDAR_CALIBRATION;
+  }
+  //   else if (fixed_format == "DISP16") {
+  //     return OB_FORMAT_DISP16;
+  //   }
+  else {
     return OB_FORMAT_UNKNOWN;
+  }
+}
+
+OBLiDARScanRate OBScanRateFromInt(const int rate) {
+  std::cout << "OBScanRateFromInt: " << rate << std::endl;
+  if (rate == 5) {
+    return OB_LIDAR_SCAN_5HZ;
+  } else if (rate == 10) {
+    return OB_LIDAR_SCAN_10HZ;
+  } else if (rate == 15) {
+    return OB_LIDAR_SCAN_15HZ;
+  } else if (rate == 20) {
+    return OB_LIDAR_SCAN_20HZ;
+  } else if (rate == 25) {
+    return OB_LIDAR_SCAN_25HZ;
+  } else if (rate == 30) {
+    return OB_LIDAR_SCAN_30HZ;
+  } else if (rate == 40) {
+    return OB_LIDAR_SCAN_40HZ;
+  } else {
+    return OB_LIDAR_SCAN_UNKNOWN;
   }
 }
 
@@ -413,8 +515,10 @@ std::string OBFormatToString(const OBFormat &format) {
       return "BYR2";
     case OB_FORMAT_RW16:
       return "RW16";
-    case OB_FORMAT_DISP16:
-      return "DISP16";
+    case OB_FORMAT_Y12C4:
+      return "Y12C4";
+    // case OB_FORMAT_DISP16:
+    //   return "DISP16";
     default:
       return "UNKNOWN";
   }
@@ -433,6 +537,9 @@ std::string ObDeviceTypeToString(const OBDeviceType &type) {
       return "structured light monocular camera";
     case OBDeviceType::OB_TOF_CAMERA:
       return "tof camera";
+    default:
+      // 处理其他未预见的情况
+      break;
   }
   return "unknown technology camera";
 }
@@ -459,13 +566,36 @@ rmw_qos_profile_t getRMWQosProfileFromString(const std::string &str_qos) {
   }
 }
 
+std::string getRMWQosProfileDescription(const rmw_qos_profile_t &qos_profile) {
+  const auto short_qos_name = [](auto policy) {
+    auto name = magic_enum::enum_name(policy);
+    constexpr size_t prefix_size = sizeof("RMW_QOS_POLICY_") - 1;
+    if (name.size() <= prefix_size) {
+      return name;
+    }
+    name.remove_prefix(prefix_size);
+    const auto separator = name.find('_');
+    if (separator < name.size()) {
+      name.remove_prefix(separator + 1);
+    }
+    return name;
+  };
+
+  std::string history(short_qos_name(qos_profile.history));
+  if (qos_profile.history == RMW_QOS_POLICY_HISTORY_KEEP_LAST) {
+    history += "(" + std::to_string(qos_profile.depth) + ")";
+  }
+  return std::string(short_qos_name(qos_profile.reliability)) + "/" +
+         std::string(short_qos_name(qos_profile.durability)) + "/" + history;
+}
+
 bool isOpenNIDevice(int pid) {
   static const std::vector<int> OPENNI_DEVICE_PIDS = {
       0x0300, 0x0301, 0x0400, 0x0401, 0x0402, 0x0403, 0x0404, 0x0407, 0x0601, 0x060b, 0x060e,
       0x060f, 0x0610, 0x0613, 0x0614, 0x0616, 0x0617, 0x0618, 0x061b, 0x062b, 0x062c, 0x062d,
       0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x0637, 0x0638, 0x0639, 0x063a, 0x0650, 0x0651,
       0x0654, 0x0655, 0x0656, 0x0657, 0x0658, 0x0659, 0x065a, 0x065b, 0x065c, 0x065d, 0x0698,
-      0x0699, 0x069a, 0x055c, 0x065e, 0x069a, 0x069f, 0x06a0};
+      0x0699, 0x069a, 0x055c, 0x065e, 0x069a, 0x069f, 0x06a0, 0x069e};
 
   return std::any_of(OPENNI_DEVICE_PIDS.begin(), OPENNI_DEVICE_PIDS.end(),
                      [pid](int pid_openni) { return pid == pid_openni; });
@@ -501,6 +631,38 @@ float depthPrecisionFromString(const std::string &depth_precision_level_str) {
   return std::stof(depth_precision_level_str_num);
 }
 
+std::string colorPowerLineFrequencyToString(int value) {
+  switch (value) {
+    case 0:
+      return "disable";
+    case 1:
+      return "50hz";
+    case 2:
+      return "60hz";
+    case 3:
+      return "auto";
+    default:
+      return "unknown";
+  }
+}
+
+std::string depthPrecisionLevelToString(int value) {
+  switch (static_cast<OB_DEPTH_PRECISION_LEVEL>(value)) {
+    case OB_PRECISION_1MM:
+      return "1mm";
+    case OB_PRECISION_0MM8:
+      return "0.8mm";
+    case OB_PRECISION_0MM4:
+      return "0.4mm";
+    case OB_PRECISION_0MM2:
+      return "0.2mm";
+    case OB_PRECISION_0MM1:
+      return "0.1mm";
+    default:
+      return "unknown";
+  }
+}
+
 OBMultiDeviceSyncMode OBSyncModeFromString(const std::string &mode) {
   if (mode == "FREE_RUN") {
     return OBMultiDeviceSyncMode::OB_MULTI_DEVICE_SYNC_MODE_FREE_RUN;
@@ -516,8 +678,47 @@ OBMultiDeviceSyncMode OBSyncModeFromString(const std::string &mode) {
     return OBMultiDeviceSyncMode::OB_MULTI_DEVICE_SYNC_MODE_SOFTWARE_TRIGGERING;
   } else if (mode == "HARDWARE_TRIGGERING") {
     return OBMultiDeviceSyncMode::OB_MULTI_DEVICE_SYNC_MODE_HARDWARE_TRIGGERING;
+  } else if (mode == "GROUP_ACTIONS") {
+    return OBMultiDeviceSyncMode::OB_MULTI_DEVICE_SYNC_MODE_GROUP_ACTIONS;
   } else {
     return OBMultiDeviceSyncMode::OB_MULTI_DEVICE_SYNC_MODE_FREE_RUN;
+  }
+}
+
+std::string disparityRangeModeToString(int value) {
+  switch (value) {
+    case 0:
+      return "64";
+    case 1:
+      return "128";
+    case 2:
+      return "256";
+    default:
+      return "unknown";
+  }
+}
+
+std::string exposureRangeModeToString(int value) {
+  switch (value) {
+    case 0:
+      return "regular";
+    case 1:
+      return "ultimate";
+    default:
+      return "unknown";
+  }
+}
+
+std::string intraCameraSyncReferenceToString(int value) {
+  switch (value) {
+    case 0:
+      return "Start";
+    case 1:
+      return "Middle";
+    case 2:
+      return "End";
+    default:
+      return "unknown";
   }
 }
 
@@ -542,17 +743,17 @@ OB_SAMPLE_RATE sampleRateFromString(std::string &sample_rate) {
     return OB_SAMPLE_RATE_200_HZ;
   } else if (sample_rate == "500hz") {
     return OB_SAMPLE_RATE_500_HZ;
-  } else if (sample_rate == "1khz") {
+  } else if (sample_rate == "1khz" || sample_rate == "1000hz") {
     return OB_SAMPLE_RATE_1_KHZ;
-  } else if (sample_rate == "2khz") {
+  } else if (sample_rate == "2khz" || sample_rate == "2000hz") {
     return OB_SAMPLE_RATE_2_KHZ;
-  } else if (sample_rate == "4khz") {
+  } else if (sample_rate == "4khz" || sample_rate == "4000hz") {
     return OB_SAMPLE_RATE_4_KHZ;
-  } else if (sample_rate == "8khz") {
+  } else if (sample_rate == "8khz" || sample_rate == "8000hz") {
     return OB_SAMPLE_RATE_8_KHZ;
-  } else if (sample_rate == "16khz") {
+  } else if (sample_rate == "16khz" || sample_rate == "16000hz") {
     return OB_SAMPLE_RATE_16_KHZ;
-  } else if (sample_rate == "32khz") {
+  } else if (sample_rate == "32khz" || sample_rate == "32000hz") {
     return OB_SAMPLE_RATE_32_KHZ;
   } else {
     RCLCPP_ERROR_STREAM(rclcpp::get_logger("utils"), "Unknown OB_SAMPLE_RATE: " << sample_rate);
@@ -667,6 +868,14 @@ OBAccelFullScaleRange fullAccelScaleRangeFromString(std::string &full_scale_rang
     return OB_ACCEL_FS_8g;
   } else if (full_scale_range == "16g") {
     return OB_ACCEL_FS_16g;
+  } else if (full_scale_range == "3g") {
+    return OB_ACCEL_FS_3g;
+  } else if (full_scale_range == "6g") {
+    return OB_ACCEL_FS_6g;
+  } else if (full_scale_range == "12g") {
+    return OB_ACCEL_FS_12g;
+  } else if (full_scale_range == "24g") {
+    return OB_ACCEL_FS_24g;
   } else {
     RCLCPP_ERROR_STREAM(rclcpp::get_logger("utils"),
                         "Unknown OB_ACCEL_FULL_SCALE_RANGE: " << full_scale_range);
@@ -684,6 +893,14 @@ std::string fullAccelScaleRangeToString(const OBAccelFullScaleRange &full_scale_
       return "8g";
     case OB_ACCEL_FS_16g:
       return "16g";
+    case OB_ACCEL_FS_3g:
+      return "3g";
+    case OB_ACCEL_FS_6g:
+      return "6g";
+    case OB_ACCEL_FS_12g:
+      return "12g";
+    case OB_ACCEL_FS_24g:
+      return "24g";
     default:
       return "2g";
   }
@@ -696,36 +913,61 @@ std::ostream &operator<<(std::ostream &os, const OBAccelFullScaleRange &rhs) {
 
 std::string parseUsbPort(const std::string &line) {
   std::string port_id;
-  std::regex self_regex("(?:[^ ]+/usb[0-9]+[0-9./-]*/){0,1}([0-9.-]+)(:){0,1}[^ ]*",
-                        std::regex_constants::ECMAScript);
+  std::regex usb_regex("(?:[^ ]+/usb[0-9]+[0-9./-]*/){0,1}([0-9.-]+)(:){0,1}[^ ]*",
+                       std::regex_constants::ECMAScript);
   std::smatch base_match;
-  bool found = std::regex_match(line, base_match, self_regex);
-  if (found) {
+  bool found_usb = std::regex_match(line, base_match, usb_regex);
+
+  if (found_usb) {
     port_id = base_match[1].str();
-    if (base_match[2].str().empty())  // This is libuvc string. Remove counter is exists.
-    {
-      std::regex end_regex = std::regex(".+(-[0-9]+$)", std::regex_constants::ECMAScript);
+
+    if (base_match[2].str().empty()) {
+      std::regex end_regex(".+(-[0-9]+$)", std::regex_constants::ECMAScript);
       bool found_end = std::regex_match(port_id, base_match, end_regex);
+
       if (found_end) {
         port_id = port_id.substr(0, port_id.size() - base_match[1].str().size());
       }
     }
+
+    return port_id;
   }
-  return port_id;
+
+  std::regex gmsl_regex("(gmsl[0-9]+)(?:-[0-9]+)*(-[0-9]+)$", std::regex_constants::ECMAScript);
+  bool found_gmsl = std::regex_match(line, base_match, gmsl_regex);
+
+  if (found_gmsl) {
+    port_id = base_match[1].str() + base_match[2].str();
+    std::cout << "Parsed GMSL Port ID: " << port_id << std::endl;
+    return port_id;
+  }
+
+  return "";
 }
 
 bool isValidJPEG(const std::shared_ptr<ob::ColorFrame> &frame) {
-  if (frame->dataSize() < 2) {  // Checking both start and end markers, so minimal size is 4
+  if (!frame) {
     return false;
   }
 
-  const auto *data = static_cast<const uint8_t *>(frame->data());
+  const auto data_size = frame->getDataSize();
+  const auto *data = static_cast<const uint8_t *>(frame->getData());
+  if (data == nullptr || data_size < 4) {
+    return false;
+  }
 
   // Check for JPEG start marker
   if (data[0] != 0xFF || data[1] != 0xD8) {
     return false;
   }
-  return true;
+
+  auto jpeg_size = data_size;
+  while (jpeg_size > 2 && data[jpeg_size - 1] == 0x00) {
+    --jpeg_size;
+  }
+
+  // Check for JPEG end marker after trimming zero padding.
+  return jpeg_size >= 4 && data[jpeg_size - 2] == 0xFF && data[jpeg_size - 1] == 0xD9;
 }
 
 std::string metaDataTypeToString(const OBFrameMetadataType &meta_data_type) {
@@ -794,6 +1036,10 @@ std::string metaDataTypeToString(const OBFrameMetadataType &meta_data_type) {
       return "frame_emitter_mode";
     case OBFrameMetadataType::OB_FRAME_METADATA_TYPE_GPIO_INPUT_DATA:
       return "gpio_input_data";
+    case OBFrameMetadataType::OB_FRAME_METADATA_TYPE_DISPARITY_SEARCH_OFFSET:
+      return "disparity_search_offset";
+    case OBFrameMetadataType::OB_FRAME_METADATA_TYPE_DISPARITY_SEARCH_RANGE:
+      return "disparity search range";
     default:
       return "unknown_field";
   }
@@ -852,4 +1098,142 @@ OBStreamType obStreamTypeFromString(const std::string &stream_type) {
     return OB_STREAM_UNKNOWN;
   }
 }
+
+namespace {
+bool isSameIntrinsic(const OBCameraIntrinsic &lhs, const OBCameraIntrinsic &rhs) {
+  return lhs.fx == rhs.fx && lhs.fy == rhs.fy && lhs.cx == rhs.cx && lhs.cy == rhs.cy &&
+         lhs.width == rhs.width && lhs.height == rhs.height;
+}
+
+bool isSameDistortion(const OBCameraDistortion &lhs, const OBCameraDistortion &rhs) {
+  return lhs.model == rhs.model && lhs.k1 == rhs.k1 && lhs.k2 == rhs.k2 && lhs.k3 == rhs.k3 &&
+         lhs.k4 == rhs.k4 && lhs.k5 == rhs.k5 && lhs.k6 == rhs.k6 && lhs.p1 == rhs.p1 &&
+         lhs.p2 == rhs.p2;
+}
+
+struct UndistortMapCacheEntry {
+  int width = 0;
+  int height = 0;
+  int image_type = 0;
+  OBCameraIntrinsic intrinsic{};
+  OBCameraDistortion distortion{};
+  cv::Mat map1;
+  cv::Mat map2;
+};
+}  // namespace
+
+UndistortedImageResult undistortImage(const cv::Mat &image, const OBCameraIntrinsic &intrinsic,
+                                      const OBCameraDistortion &distortion) {
+  UndistortedImageResult result;
+  result.new_intrinsic = intrinsic;
+
+  if (image.empty()) {
+    return result;
+  }
+
+  cv::Mat map1;
+  cv::Mat map2;
+  {
+    static std::mutex cache_mutex;
+    static std::vector<UndistortMapCacheEntry> map_cache;
+
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto cache_it =
+        std::find_if(map_cache.begin(), map_cache.end(), [&](const UndistortMapCacheEntry &entry) {
+          return entry.width == image.cols && entry.height == image.rows &&
+                 entry.image_type == image.type() && isSameIntrinsic(entry.intrinsic, intrinsic) &&
+                 isSameDistortion(entry.distortion, distortion);
+        });
+
+    if (cache_it == map_cache.end()) {
+      UndistortMapCacheEntry entry;
+      entry.width = image.cols;
+      entry.height = image.rows;
+      entry.image_type = image.type();
+      entry.intrinsic = intrinsic;
+      entry.distortion = distortion;
+
+      cv::Mat camera_matrix = (cv::Mat_<double>(3, 3) << intrinsic.fx, 0.0, intrinsic.cx, 0.0,
+                               intrinsic.fy, intrinsic.cy, 0.0, 0.0, 1.0);
+      cv::Mat dist_coeffs =
+          (cv::Mat_<double>(8, 1) << distortion.k1, distortion.k2, distortion.p1, distortion.p2,
+           distortion.k3, distortion.k4, distortion.k5, distortion.k6);
+      cv::initUndistortRectifyMap(camera_matrix, dist_coeffs, cv::Mat(), camera_matrix,
+                                  cv::Size(image.cols, image.rows), CV_16SC2, entry.map1,
+                                  entry.map2);
+      map_cache.emplace_back(std::move(entry));
+      cache_it = std::prev(map_cache.end());
+    }
+
+    map1 = cache_it->map1;
+    map2 = cache_it->map2;
+  }
+
+  result.image.create(image.size(), image.type());
+  cv::remap(image, result.image, map1, map2, cv::INTER_LINEAR);
+  result.new_intrinsic.width = image.cols;
+  result.new_intrinsic.height = image.rows;
+  return result;
+}
+std::string getDistortionModels(OBCameraDistortion distortion) {
+  switch (distortion.model) {
+    case OB_DISTORTION_NONE:
+      return sensor_msgs::distortion_models::PLUMB_BOB;
+    case OB_DISTORTION_MODIFIED_BROWN_CONRADY:
+      return sensor_msgs::distortion_models::PLUMB_BOB;
+    case OB_DISTORTION_INVERSE_BROWN_CONRADY:
+      return sensor_msgs::distortion_models::PLUMB_BOB;
+    case OB_DISTORTION_BROWN_CONRADY:
+      return sensor_msgs::distortion_models::PLUMB_BOB;
+    case OB_DISTORTION_BROWN_CONRADY_K6:
+      return sensor_msgs::distortion_models::RATIONAL_POLYNOMIAL;
+    case OB_DISTORTION_KANNALA_BRANDT4:
+      return sensor_msgs::distortion_models::EQUIDISTANT;
+    default:
+      return sensor_msgs::distortion_models::PLUMB_BOB;
+  }
+}
+
+std::string calcMD5(const std::string &data) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int digest_len = 0;
+
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  EVP_DigestInit_ex(ctx, EVP_md5(), nullptr);
+  EVP_DigestUpdate(ctx, data.data(), data.size());
+  EVP_DigestFinal_ex(ctx, digest, &digest_len);
+  EVP_MD_CTX_free(ctx);
+
+  std::stringstream ss;
+  ss << std::hex << std::setfill('0');
+  for (unsigned int i = 0; i < digest_len; ++i) ss << std::setw(2) << (int)digest[i];
+  return ss.str();
+}
+double getScanAngleIncrement(OBLiDARScanRate fps) {
+  switch (fps) {
+    case OB_LIDAR_SCAN_15HZ:
+      return deg2rad(0.075);
+    case OB_LIDAR_SCAN_20HZ:
+      return deg2rad(0.1);
+    case OB_LIDAR_SCAN_25HZ:
+      return deg2rad(0.125);
+    case OB_LIDAR_SCAN_30HZ:
+      return deg2rad(0.15);
+    case OB_LIDAR_SCAN_40HZ:
+      return deg2rad(0.2);
+    default:
+      return deg2rad(0.1);
+  }
+}
+
+double deg2rad(double deg) { return deg * M_PI / 180.0; }
+
+double rad2deg(double rad) {
+  double angle_degrees = rad * (180.0 / M_PI);
+  if (angle_degrees < 0) {
+    angle_degrees += 360.0;
+  }
+  return angle_degrees;
+}
+
 }  // namespace orbbec_camera

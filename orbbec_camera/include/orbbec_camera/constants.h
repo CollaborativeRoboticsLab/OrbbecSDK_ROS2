@@ -18,12 +18,13 @@
 
 #include <string>
 #include <cstdlib>
+#include <cstdint>
 
 #define THREAD_NUM 4
 
-#define OB_ROS_MAJOR_VERSION 1
-#define OB_ROS_MINOR_VERSION 5
-#define OB_ROS_PATCH_VERSION 10
+#define OB_ROS_MAJOR_VERSION 2
+#define OB_ROS_MINOR_VERSION 10
+#define OB_ROS_PATCH_VERSION 7
 
 #ifndef STRINGIFY
 #define STRINGIFY(arg) #arg
@@ -112,6 +113,8 @@ const int32_t OPENNI_END_PID = 0x06FF;
 const int32_t ASTRA_MINI_PID = 0x0404;
 const int32_t ASTRA_MINI_S_PID = 0x0407;
 const int GEMINI2_PID = 0x0670;
+const int GEMINI2L_PID = 0x0673;
+
 const int GEMINI2R_PID = 0x06d0;
 const int GEMINI2RL_PID = 0x06d1;
 
@@ -126,7 +129,45 @@ const int32_t GEMINI_330L_PID = 0x0805;   // Gemini 336L
 const int32_t GEMINI_336L_PID = 0x0807;   // Gemini 335Lg
 const int32_t GEMINI_335LG_PID = 0x080B;  // Gemini 336Lg
 const int32_t GEMINI_336LG_PID = 0x080D;
-const int32_t GEMINI_335LE_PID = 0x080E;  // Gemini 335Le
-const int32_t GEMINI_336LE_PID = 0x0810;  // Gemini 335Le
+const int32_t GEMINI_335LE_PID = 0x080E;                  // Gemini 335Le
+const int32_t GEMINI_336LE_PID = 0x0810;                  // Gemini 335Le
+const int32_t CUSTOM_ADVANTECH_GEMINI_336_PID = 0x0816;   // Custom Advantech Gemini 336
+const int32_t CUSTOM_ADVANTECH_GEMINI_336L_PID = 0x0817;  // Custom Advantech Gemini 336L
+const int32_t DABAI_MAX_PID = 0x069a;                     // dabai max
+const int32_t DABAI_A_PID = 0x0A12;                       // DaBai A
+const int32_t DABAI_AL_PID = 0x0A13;                      // DaBai AL
+const int32_t GEMINI_345_PID = 0x0812;                    // Gemini 345
+const int32_t GEMINI_345LG_PID = 0x0813;                  // Gemini 345Lg
+const int32_t GEMINI_338_PID = 0x0818;                    // Gemini 338
+const int32_t GEMINI_435Le_PID = 0x815;                   // Gemini 435Le
+const int32_t GEMINI_305_PID = 0x0840;                    // Gemini 305
+const int32_t GEMINI_305_PID2 = 0x0841;                   // Gemini 305
+const int32_t GEMINI_305G_PID = 0x0842;                   // Gemini 305g
+const int32_t GEMINI_301G_PID = 0x0843;                   // Gemini 301g
+const int32_t GEMINI_309G_PID = 0x0845;                   // Gemini 309g
+const int32_t GEMINI_338LG_PID = 0x081A;                  // Gemini 338Lg
+const int32_t GEMINI_338LE_PID = 0x081B;                  // Gemini 338Le
+const int32_t GEMINI_338L_PID = 0x081C;                   // Gemini 338L
+const int32_t GEMINI_331L_PID = 0x081D;                   // Gemini 331L
+
+inline bool isGemini330SeriesPID(uint32_t pid) {
+  return pid == GEMINI_335_PID || pid == GEMINI_330_PID || pid == GEMINI_336_PID ||
+         pid == GEMINI_335L_PID || pid == GEMINI_330L_PID || pid == GEMINI_336L_PID ||
+         pid == GEMINI_335LG_PID || pid == GEMINI_336LG_PID || pid == GEMINI_335LE_PID ||
+         pid == GEMINI_336LE_PID || pid == CUSTOM_ADVANTECH_GEMINI_336_PID ||
+         pid == CUSTOM_ADVANTECH_GEMINI_336L_PID || pid == GEMINI_338_PID ||
+         pid == GEMINI_338LG_PID || pid == GEMINI_338LE_PID || pid == GEMINI_338L_PID ||
+         pid == GEMINI_331L_PID;
+}
+
+inline bool isGemini301SeriesPID(uint32_t pid) {
+  return pid == GEMINI_305_PID || pid == GEMINI_305_PID2 || pid == GEMINI_305G_PID ||
+         pid == GEMINI_301G_PID || pid == GEMINI_309G_PID;
+}
+
+inline bool isGmslCameraPID(uint32_t pid) {
+  return pid == GEMINI_335LG_PID || pid == GEMINI_338LG_PID || pid == GEMINI_345LG_PID ||
+         pid == GEMINI_305G_PID || pid == GEMINI_309G_PID;
+}
 
 }  // namespace orbbec_camera
