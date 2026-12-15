@@ -20,6 +20,7 @@ debian/
 
 # Compiled Dynamic libraries
 *.so
+!orbbec_camera/SDK/**/*.so
 *.dylib
 *.dll
 
@@ -142,8 +143,8 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
+# lib/
+# lib64/
 parts/
 sdist/
 var/
@@ -400,11 +401,11 @@ mono_crash.*
 [Dd]ebugPublic/
 [Rr]elease/
 [Rr]eleases/
-x64/
-x86/
-[Ww][Ii][Nn]32/
-[Aa][Rr][Mm]/
-[Aa][Rr][Mm]64/
+# x64/
+# x86/
+# [Ww][Ii][Nn]32/
+# [Aa][Rr][Mm]/
+# [Aa][Rr][Mm]64/
 bld/
 [Bb]in/
 [Oo]bj/
@@ -764,7 +765,11 @@ FodyWeavers.xsd
 # JetBrains Rider
 *.sln.iml
 
+
 ### VisualStudio Patch ###
 # Additional files built by Visual Studio
 
 # End of https://www.toptal.com/developers/gitignore/api/visualstudio,visualstudiocode,c++,python,jetbrains+all,ros,ros2
+
+# Local agent instructions
+AGENTS.md
